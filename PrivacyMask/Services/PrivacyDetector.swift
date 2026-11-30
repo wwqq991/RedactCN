@@ -1,8 +1,12 @@
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import Foundation
 import UIKit
 import Vision
 
 enum PrivacyDetector {
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
     private struct PatternRule {
         let category: PrivacyCategory
         let regex: NSRegularExpression
@@ -44,8 +48,8 @@ enum PrivacyDetector {
             (.expressOrder, #"(?<![A-Za-z0-9])(?:SF\d{13}|JD[A-Z0-9]{11,15}|YT\d{13}|ZT\d{12,14}|JT\d{13}|75\d{12}|78\d{12}|46\d{12})(?![A-Za-z0-9])"#, 0, nil),
             (.expressOrder, #"(?:快递单号|运单号|物流单号|订单号|订单编号|交易单号|商户单号|支付单号|单号)[:：\s]*([A-Za-z0-9\-]{8,32})"#, 1, nil),
 
-            // 8. 银行卡号（Luhn 校验防误杀）& 统一社会信用代码
-            (.bankCard, #"(?<!\d)(?:\d{4}[-\s]?){3}\d{4,7}(?!\d)"#, 0, isValidBankCard),
+            // 8. 银行卡号（Luhn 校验 + 4 位分组/银联 Visa Master 反光容错）& 统一社会信用代码
+            (.bankCard, #"(?<!\d)(?:\d{4}[-\s]?){3}\d{4,7}(?!\d)"#, 0, isLikelyBankCard),
             (.bankCard, #"(?<![A-Z0-9])[159Y][1239][0-9]{6}[0-9A-HJ-NPQRTUWXY]{10}(?![A-Z0-9])"#, 0, nil),
 
             // 9. 邮箱
@@ -81,11 +85,8 @@ enum PrivacyDetector {
 
         let needsTextOCR = options.enabledCategories.contains(where: \.isTextBased)
 
-        let textRequest = VNRecognizeTextRequest()
+        let textRequest = makeTextRequest()
         if needsTextOCR {
-            textRequest.recognitionLevel = .accurate
-            textRequest.usesLanguageCorrection = false
-            textRequest.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
             requests.append(textRequest)
         }
 
@@ -101,6 +102,7 @@ enum PrivacyDetector {
 
         guard !requests.isEmpty else { return [] }
 
+        // Pass 1: Original image
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         do {
             try handler.perform(requests)
@@ -114,19 +116,66 @@ enum PrivacyDetector {
 
         if options.enabledCategories.contains(.face), let faces = faceRequest.results {
             for face in faces {
-                let rect = convertVisionRect(face.boundingBox, padX: 0.015, padY: 0.02)
-                results.append(DetectedRegion(category: .face, normalizedRect: rect))
+                let quad = convertVisionRect(face.boundingBox).expanded(padWidth: 0.015, padHeight: 0.02)
+                results.append(DetectedRegion(category: .face, quad: quad))
             }
         }
 
         if options.enabledCategories.contains(.barcode), let barcodes = barcodeRequest.results {
             for code in barcodes {
-                let rect = convertVisionRect(code.boundingBox, padX: 0.01, padY: 0.01)
-                results.append(DetectedRegion(category: .barcode, normalizedRect: rect))
+                let quad = convertVisionQuad(code).expanded(padWidth: 0.01, padHeight: 0.01)
+                results.append(DetectedRegion(category: .barcode, quad: quad))
+            }
+        }
+
+        // Pass 2: Glare-resistant enhanced image (recovers glossy card / embossed digits under reflection)
+        if needsTextOCR, let enhancedImage = makeGlareReducedCGImage(from: cgImage) {
+            let enhancedTextRequest = makeTextRequest()
+            let enhancedHandler = VNImageRequestHandler(cgImage: enhancedImage, orientation: .up, options: [:])
+            if (try? enhancedHandler.perform([enhancedTextRequest])) != nil,
+               let observations = enhancedTextRequest.results {
+                results.append(contentsOf: extractSensitiveTextRegions(from: observations, options: options))
             }
         }
 
         return deduplicate(results)
+    }
+
+    private static func makeTextRequest() -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        request.minimumTextHeight = 0.012
+        return request
+    }
+
+    /// Suppresses specular highlights on glossy cards and boosts local contrast + edge clarity for OCR.
+    private static func makeGlareReducedCGImage(from cgImage: CGImage) -> CGImage? {
+        let input = CIImage(cgImage: cgImage)
+
+        let highlightShadow = CIFilter.highlightShadowAdjust()
+        highlightShadow.inputImage = input
+        highlightShadow.highlightAmount = 0.25
+        highlightShadow.shadowAmount = 0.35
+
+        guard let step1 = highlightShadow.outputImage else { return nil }
+
+        let colorControls = CIFilter.colorControls()
+        colorControls.inputImage = step1
+        colorControls.saturation = 0.0
+        colorControls.contrast = 1.45
+        colorControls.brightness = -0.02
+
+        guard let step2 = colorControls.outputImage else { return nil }
+
+        let sharpen = CIFilter.unsharpMask()
+        sharpen.inputImage = step2
+        sharpen.radius = 2.0
+        sharpen.intensity = 0.85
+
+        guard let output = sharpen.outputImage?.cropped(to: input.extent) else { return nil }
+        return ciContext.createCGImage(output, from: input.extent)
     }
 
     private static func extractSensitiveTextRegions(
@@ -159,12 +208,11 @@ enum PrivacyDetector {
                         continue
                     }
 
-                    let box = (try? candidate.boundingBox(for: swiftRange)?.boundingBox) ?? observation.boundingBox
-                    let rect = convertVisionRect(box, padX: 0.006, padY: 0.004)
+                    let quad = orientedQuad(for: swiftRange, candidate: candidate, fallback: observation)
                     regions.append(
                         DetectedRegion(
                             category: rule.category,
-                            normalizedRect: rect,
+                            quad: quad,
                             matchedText: matchedString
                         )
                     )
@@ -180,12 +228,11 @@ enum PrivacyDetector {
                         options: [.caseInsensitive, .diacriticInsensitive],
                         range: searchStart..<text.endIndex
                       ) {
-                    let box = (try? candidate.boundingBox(for: foundRange)?.boundingBox) ?? observation.boundingBox
-                    let rect = convertVisionRect(box, padX: 0.006, padY: 0.004)
+                    let quad = orientedQuad(for: foundRange, candidate: candidate, fallback: observation)
                     regions.append(
                         DetectedRegion(
                             category: .customKeyword,
-                            normalizedRect: rect,
+                            quad: quad,
                             matchedText: String(text[foundRange])
                         )
                     )
@@ -213,10 +260,19 @@ enum PrivacyDetector {
         return chars[17] == checkCodes[sum % 11]
     }
 
-    /// Luhn check for 16-19 digit bank card numbers.
-    private static func isValidBankCard(_ raw: String) -> Bool {
+    /// Bank card validator: passes Luhn OR standard 4-digit grouped card layout OR common BIN prefixes (62/4/5)
+    /// so a single misread digit under card glare still gets safely redacted.
+    private static func isLikelyBankCard(_ raw: String) -> Bool {
         let digits = raw.compactMap(\.wholeNumberValue)
         guard (16...19).contains(digits.count) else { return false }
+        if isValidLuhn(digits) { return true }
+        let hasCardGrouping = raw.contains(" ") || raw.contains("-")
+        if hasCardGrouping { return true }
+        let joined = digits.map(String.init).joined()
+        return joined.hasPrefix("62") || joined.hasPrefix("4") || joined.hasPrefix("5")
+    }
+
+    private static func isValidLuhn(_ digits: [Int]) -> Bool {
         var sum = 0
         for (idx, digit) in digits.reversed().enumerated() {
             if idx % 2 == 1 {
@@ -231,31 +287,60 @@ enum PrivacyDetector {
 
     // MARK: - Geometry
 
-    /// Converts Vision bottom-left normalized rect to standard top-left normalized rect with slight padding.
-    private static func convertVisionRect(_ visionRect: CGRect, padX: CGFloat, padY: CGFloat) -> CGRect {
-        let x = max(0, visionRect.origin.x - padX)
-        let y = max(0, (1.0 - visionRect.origin.y - visionRect.height) - padY)
-        let maxWidth = 1.0 - x
-        let maxHeight = 1.0 - y
-        let width = min(maxWidth, visionRect.width + padX * 2)
-        let height = min(maxHeight, visionRect.height + padY * 2)
-        return CGRect(x: x, y: y, width: width, height: height)
+    private static func orientedQuad(
+        for range: Range<String.Index>,
+        candidate: VNRecognizedText,
+        fallback observation: VNRecognizedTextObservation
+    ) -> NormalizedQuad {
+        if let rectObs = try? candidate.boundingBox(for: range) {
+            return convertVisionQuad(rectObs).expanded(padWidth: 0.006, padHeight: 0.004)
+        }
+        return convertVisionQuad(observation).expanded(padWidth: 0.006, padHeight: 0.004)
+    }
+
+    private static func convertVisionQuad(_ obs: VNRectangleObservation) -> NormalizedQuad {
+        func flipY(_ p: CGPoint) -> CGPoint {
+            CGPoint(x: min(max(p.x, 0), 1), y: min(max(1.0 - p.y, 0), 1))
+        }
+        return NormalizedQuad(
+            topLeft: flipY(obs.topLeft),
+            topRight: flipY(obs.topRight),
+            bottomRight: flipY(obs.bottomRight),
+            bottomLeft: flipY(obs.bottomLeft)
+        )
+    }
+
+    private static func convertVisionRect(_ visionRect: CGRect) -> NormalizedQuad {
+        let rect = CGRect(
+            x: max(0, visionRect.origin.x),
+            y: max(0, 1.0 - visionRect.origin.y - visionRect.height),
+            width: min(1.0, visionRect.width),
+            height: min(1.0, visionRect.height)
+        )
+        return NormalizedQuad(rect: rect)
     }
 
     private static func deduplicate(_ regions: [DetectedRegion]) -> [DetectedRegion] {
         var unique: [DetectedRegion] = []
         for region in regions {
-            let overlapsHeavily = unique.contains { existing in
-                let inter = existing.normalizedRect.intersection(region.normalizedRect)
+            let isDuplicate = unique.contains { existing in
+                let r1 = existing.normalizedRect
+                let r2 = region.normalizedRect
+                let inter = r1.intersection(r2)
                 guard !inter.isNull else { return false }
+
                 let interArea = inter.width * inter.height
-                let minArea = min(
-                    existing.normalizedRect.width * existing.normalizedRect.height,
-                    region.normalizedRect.width * region.normalizedRect.height
-                )
-                return minArea > 0 && (interArea / minArea) > 0.8
+                let minRectArea = min(r1.width * r1.height, r2.width * r2.height)
+                let rectOverlap = minRectArea > 0 ? (interArea / minRectArea) : 0
+
+                let c1 = existing.quad.center
+                let c2 = region.quad.center
+                let centerDist = hypot(c1.x - c2.x, c1.y - c2.y)
+                let minSpan = min(max(r1.width, r1.height), max(r2.width, r2.height))
+
+                return rectOverlap > 0.72 || (rectOverlap > 0.45 && centerDist < minSpan * 0.25)
             }
-            if !overlapsHeavily {
+            if !isDuplicate {
                 unique.append(region)
             }
         }

@@ -28,13 +28,23 @@ struct RedactionCanvasView: View {
                     .frame(width: imageFrame.width, height: imageFrame.height)
                     .position(x: imageFrame.midX, y: imageFrame.midY)
 
-                // Interactive region outlines
+                // Interactive region outlines (oriented quads)
                 if showOutlines && !isComparingOriginal {
                     ForEach(regions) { region in
-                        let rect = denormalizedRect(region.normalizedRect, in: imageFrame)
-                        RegionOutlineView(region: region)
-                            .frame(width: max(rect.width, 16), height: max(rect.height, 16))
-                            .position(x: rect.midX, y: rect.midY)
+                        let shape = QuadShape(quad: region.quad, imageFrame: imageFrame)
+                        shape
+                            .fill(region.isEnabled ? Color.clear : Color.secondary.opacity(0.14))
+                            .overlay(
+                                shape.stroke(
+                                    region.isEnabled ? Color.green : Color.secondary.opacity(0.75),
+                                    style: StrokeStyle(
+                                        lineWidth: region.isEnabled ? 1.8 : 1.2,
+                                        lineJoin: .round,
+                                        dash: region.isEnabled ? [] : [4, 3]
+                                    )
+                                )
+                            )
+                            .contentShape(shape)
                             .onTapGesture {
                                 guard !isDrawingManualBox else { return }
                                 onToggleRegion(region.id)
@@ -143,32 +153,25 @@ struct RedactionCanvasView: View {
         let originY = (containerSize.height - height) / 2
         return CGRect(x: originX, y: originY, width: width, height: height)
     }
-
-    private func denormalizedRect(_ normalized: CGRect, in imageFrame: CGRect) -> CGRect {
-        CGRect(
-            x: imageFrame.minX + normalized.origin.x * imageFrame.width,
-            y: imageFrame.minY + normalized.origin.y * imageFrame.height,
-            width: normalized.width * imageFrame.width,
-            height: normalized.height * imageFrame.height
-        )
-    }
 }
 
-private struct RegionOutlineView: View {
-    let region: DetectedRegion
+private struct QuadShape: Shape {
+    let quad: NormalizedQuad
+    let imageFrame: CGRect
 
-    var body: some View {
-        RoundedRectangle(cornerRadius: 3)
-            .stroke(
-                region.isEnabled ? Color.green : Color.secondary.opacity(0.75),
-                style: StrokeStyle(
-                    lineWidth: region.isEnabled ? 1.8 : 1.2,
-                    dash: region.isEnabled ? [] : [4, 3]
-                )
+    func path(in rect: CGRect) -> Path {
+        func mapPoint(_ p: CGPoint) -> CGPoint {
+            CGPoint(
+                x: imageFrame.minX + p.x * imageFrame.width,
+                y: imageFrame.minY + p.y * imageFrame.height
             )
-            .background(
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(region.isEnabled ? Color.clear : Color.secondary.opacity(0.12))
-            )
+        }
+        var path = Path()
+        path.move(to: mapPoint(quad.topLeft))
+        path.addLine(to: mapPoint(quad.topRight))
+        path.addLine(to: mapPoint(quad.bottomRight))
+        path.addLine(to: mapPoint(quad.bottomLeft))
+        path.closeSubpath()
+        return path
     }
 }

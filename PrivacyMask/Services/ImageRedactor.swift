@@ -56,30 +56,35 @@ enum ImageRedactor {
 
             let cgContext = context.cgContext
             for region in activeRegions {
-                let targetRect = CGRect(
-                    x: region.normalizedRect.origin.x * canvasSize.width,
-                    y: region.normalizedRect.origin.y * canvasSize.height,
-                    width: region.normalizedRect.width * canvasSize.width,
-                    height: region.normalizedRect.height * canvasSize.height
-                ).integral
+                let p0 = CGPoint(x: region.quad.topLeft.x * canvasSize.width, y: region.quad.topLeft.y * canvasSize.height)
+                let p1 = CGPoint(x: region.quad.topRight.x * canvasSize.width, y: region.quad.topRight.y * canvasSize.height)
+                let p2 = CGPoint(x: region.quad.bottomRight.x * canvasSize.width, y: region.quad.bottomRight.y * canvasSize.height)
+                let p3 = CGPoint(x: region.quad.bottomLeft.x * canvasSize.width, y: region.quad.bottomLeft.y * canvasSize.height)
 
-                guard targetRect.width >= 2, targetRect.height >= 2 else { continue }
+                let widthSpan = hypot(p1.x - p0.x, p1.y - p0.y)
+                let heightSpan = hypot(p3.x - p0.x, p3.y - p0.y)
+                guard widthSpan >= 2, heightSpan >= 2 else { continue }
+
+                let clipPath = UIBezierPath()
+                clipPath.move(to: p0)
+                clipPath.addLine(to: p1)
+                clipPath.addLine(to: p2)
+                clipPath.addLine(to: p3)
+                clipPath.close()
 
                 cgContext.saveGState()
-                let cornerRadius = min(targetRect.width, targetRect.height) * 0.12
-                let clipPath = UIBezierPath(roundedRect: targetRect, cornerRadius: cornerRadius)
                 clipPath.addClip()
 
                 switch style {
                 case .solidBlack:
                     UIColor.black.setFill()
-                    cgContext.fill(targetRect)
+                    clipPath.fill()
                 case .pixelate, .blur:
                     if let overlay = filteredOverlay {
                         overlay.draw(in: fullRect)
                     } else {
                         UIColor.black.setFill()
-                        cgContext.fill(targetRect)
+                        clipPath.fill()
                     }
                 }
 
