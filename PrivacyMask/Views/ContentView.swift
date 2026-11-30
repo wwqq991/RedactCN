@@ -1,11 +1,13 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @StateObject private var viewModel = EditorViewModel()
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var showSettings = false
     @State private var showMetadataDetail = false
+    @State private var showCamera = false
 
     var body: some View {
         NavigationStack {
@@ -63,6 +65,12 @@ struct ContentView: View {
                     ShareSheet(items: [url])
                 }
             }
+            .fullScreenCover(isPresented: $showCamera) {
+                CameraPicker { captured in
+                    Task { await viewModel.loadCapturedImage(captured) }
+                }
+                .ignoresSafeArea()
+            }
             .alert("原图隐私元数据", isPresented: $showMetadataDetail) {
                 Button("知道了", role: .cancel) {}
             } message: {
@@ -105,6 +113,18 @@ struct ContentView: View {
                         .padding(.vertical, 14)
                 }
                 .buttonStyle(.borderedProminent)
+
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button {
+                        showCamera = true
+                    } label: {
+                        Label("拍照并立即处理", systemImage: "camera.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                    }
+                    .buttonStyle(.bordered)
+                }
 
                 Button {
                     Task { await viewModel.pasteFromClipboard() }
@@ -248,11 +268,20 @@ struct ContentView: View {
 
                 HStack(spacing: 10) {
                     PhotosPicker(selection: $selectedPhotoItem, matching: .images, photoLibrary: .shared()) {
-                        Label("换图", systemImage: "photo")
+                        Image(systemName: "photo")
                             .font(.subheadline.weight(.medium))
-                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button {
+                            showCamera = true
+                        } label: {
+                            Image(systemName: "camera")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                    }
 
                     Button {
                         viewModel.copyToClipboard()

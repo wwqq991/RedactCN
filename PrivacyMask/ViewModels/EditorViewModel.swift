@@ -49,15 +49,20 @@ final class EditorViewModel: ObservableObject {
 
     func pasteFromClipboard() async {
         if let image = UIPasteboard.general.image {
-            let normalized = image.normalizedUpOrientation()
-            originalImage = normalized
-            previewImage = normalized
-            metadataSummary = .empty
-            regions = []
-            await scanCurrentImage()
+            await loadCapturedImage(image)
         } else {
             showToast("剪贴板里没有图片")
         }
+    }
+
+    func loadCapturedImage(_ image: UIImage) async {
+        let normalized = image.normalizedUpOrientation()
+        originalImage = normalized
+        previewImage = normalized
+        metadataSummary = .empty
+        regions = []
+        isDrawingManualBox = false
+        await scanCurrentImage()
     }
 
     func loadImageData(_ data: Data) async {

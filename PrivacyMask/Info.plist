@@ -22,6 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>需要相机权限以直接拍照并在本地进行隐私打码处理。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>需要相册写入权限以保存已去除隐私信息的图片。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
